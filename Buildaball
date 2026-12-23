@@ -599,13 +599,21 @@ local function bank()
 end
 local function inTower() return attr("Floor", 1) > 1 or attr("Start", 1) > 1 or attr("Lost", false) end
 local function insideHall() local r, s = root(), workspace.Tower.Level_1.Floor return r and math.abs(r.Position.X - s.Position.X) < s.Size.X / 2 and math.abs(r.Position.Z - s.Position.Z) < s.Size.Z / 2 end
+local lastTrouble = 0
+local function trouble(msg) -- say why Auto tower stopped, without spamming
+	B.state = msg
+	if os.clock() - lastTrouble < 8 then return end
+	lastTrouble = os.clock()
+	warn("[GoldHub] " .. msg)
+	notify("Auto tower", msg)
+end
 local function towerStep(b)
 	local f, s = attr("Floor", 1), attr("Start", 1)
 	if attr("Lost", false) or f > M.Config.LAST_FLOOR then bank() return end
 	if f > s and f == B.nextFloor(b) and S.TowerMode == "Climb" and B.stuck(b) then bank() return end -- known: needs more damage first
 	B.state = "Checking floor " .. f
 	local e = evalFloor(b, f)
-	if not e then return end
+	if not e then trouble("Couldn't simulate floor " .. f .. (B.err and ": " .. B.err or "")) return end
 	B.now = {f = f, p = e.p}
 	local go
 	local stuck = S.TowerMode == "Climb" and B.stuck(b)
@@ -620,26 +628,39 @@ local function towerStep(b)
 		return
 	end
 	local L = workspace.Tower:FindFirstChild("Level_" .. f)
-	local pr = L and L.Spot:FindFirstChild("FightPrompt")
-	if not pr then return end
-	if not waitFor(4, function() return pr.Enabled end) then return end
+	local spot = L and L:FindFirstChild("Spot")
+	local pr = spot and (spot:FindFirstChild("FightPrompt", true) or L:FindFirstChild("FightPrompt", true))
+	if not pr then trouble("No fight prompt found on floor " .. f) return end
 	local r = root()
-	if not r or (r.Position - L.Spot.Position).Magnitude > 60 then tpTo(L.Spot.Position, 30) end
+	if not r or (r.Position - spot.Position).Magnitude > 8 then tpTo(spot.Position, 6) end -- the prompt only works up close
+	if not waitFor(4, function() return pr.Enabled end) then trouble("Fight prompt on floor " .. f .. " is disabled") return end
 	human(0.3, 0.9)
 	B.state = "Fighting floor " .. f .. " (" .. pct(e.p) .. ")"
 	prompt(pr)
-	waitFor(4, function() return attr("Where") == "arena" end)
+	if not waitFor(4, function() return attr("Where") == "arena" end) then trouble("Used the fight prompt on floor " .. f .. " but no fight started") end
 end
 local function enterTower(b)
-	B.state = "Teleporting to the tower"
+	B.state = "Entering the tower"
 	B.runAt = os.clock()
 	local s = workspace.Tower.Level_1.Floor
 	local r = root()
 	if r and (flat(r.Position, s.Position) > 400 or math.abs(r.Position.Y - s.Position.Y) > 100) then goHome() end -- on another island (cursed, forge): no way to walk from there
-	tpTo(Vector3.new(s.Position.X, s.Position.Y + 5, s.Position.Z - 14), 12)
+	local inside = Vector3.new(s.Position.X, s.Position.Y + 5, s.Position.Z - 14)
+	-- teleport to just outside the hall and walk the last bit, so the game notices you entering
+	tpTo(Vector3.new(s.Position.X, s.Position.Y + 5, s.Position.Z - s.Size.Z / 2 - 6), 6)
+	local from = os.clock()
+	while os.clock() - from < 6 and alive() and attr("Floor", 1) <= 1 do
+		local rt, h = root(), hum()
+		if not (rt and h) or flat(rt.Position, inside) < 5 then break end
+		h:MoveTo(inside)
+		task.wait(0.1)
+	end
+	if attr("Floor", 1) <= 1 and not insideHall() then tpTo(inside, 6) end
 	waitFor(3, function() return attr("Floor", 1) > 1 end)
 	landed()
-	if attr("Floor", 1) == 1 and insideHall() then towerStep(b) end -- floor 1 start (new balls)
+	if attr("Floor", 1) == 1 then -- floor 1 start (new balls)
+		if insideHall() then towerStep(b) else trouble("Couldn't get inside the tower") end
+	end
 end
 local function nextFloor(b) return math.min((b.best or 0) + 1, M.Config.LAST_FLOOR) end -- best = the last floor this ball BEAT; the tower drops it there again
 -- chance to win every floor from..to in a row
