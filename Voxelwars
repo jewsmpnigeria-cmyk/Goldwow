@@ -1,9 +1,6 @@
 --[[
-    GoldHub - Voxel Wars (Full Fixed + Optimized Build)
-    Fixes:
-      - Return-only spreadDir hook to avoid 'rad' Vector3 crash in ARClient
-      - Removed varargs from the previous hook design for mobile executor safety
-      - Throttled FOV updates, cached raycast exclusions, and leak-free ESP cleanup
+    GoldHub - Voxel Wars (Hookless Build)
+    GunRecoil hook removed so ARClient shooting is not broken.
 ]]
 
 -- 1. Cleanup old UI instances
@@ -18,15 +15,12 @@ local Aurora = loadstring(game:HttpGet("https://raw.githubusercontent.com/jewsmp
 
 -- 3. Executor Compatibility Fallbacks
 local cloneref = cloneref or function(p) return p end
-local clonefunction = clonefunction or function(p) return p end
-local newcclosure = newcclosure or clonefunction
 local identifyexecutor = identifyexecutor and identifyexecutor() or "Unknown Executor"
 
 -- 4. Services & References
 local Players = cloneref(game:GetService("Players"))
 local UserInputService = cloneref(game:GetService("UserInputService"))
 local RunService = cloneref(game:GetService("RunService"))
-local ReplicatedStorage = cloneref(game:GetService("ReplicatedStorage"))
 
 local localPlayer = Players.LocalPlayer
 local currentCamera = workspace.CurrentCamera
@@ -39,10 +33,6 @@ local touchEnabled = UserInputService.TouchEnabled
 -- State
 local State = {
     ESP = false,
-    SilentAim = false,
-    AimPart = "Head",
-    TeamCheck = true,
-    WallCheck = false,
     ShowFOV = false,
     FOVRadius = 150,
 }
@@ -50,34 +40,7 @@ local State = {
 local ESPObjects = {}
 local ESPConnections = {}
 
--- 5. Voxel Modules & Workspace References
-local voxelLoose = workspace:FindFirstChild("VoxelLoose")
-local voxelFireFX = workspace:FindFirstChild("VoxelFireFX")
-local voxelChips = workspace:FindFirstChild("VoxelChips")
-local vehicleHulls = workspace:FindFirstChild("VehicleHulls")
-local helicopters = workspace:FindFirstChild("Helicopters")
-
-local excludeFilter = {}
-for _, inst in ipairs({ voxelLoose, voxelFireFX, voxelChips, vehicleHulls, helicopters }) do
-    if inst then table.insert(excludeFilter, inst) end
-end
-
-local recoilCore, gunRecoil, ballistics, tracers
-if hookfunction and require then
-    local ok1, gr = pcall(require, ReplicatedStorage.Voxel.GunRecoil)
-    local ok2, rc = pcall(require, ReplicatedStorage.Voxel.RecoilCore)
-    local ok3, ba = pcall(require, ReplicatedStorage.Voxel.Ballistics)
-    local ok4, tr = pcall(require, ReplicatedStorage.Voxel.Tracers)
-    if ok1 and ok2 and ok3 and ok4 and botRigs then
-        gunRecoil, recoilCore, ballistics, tracers = gr, rc, ba, tr
-    else
-        warn("[GoldHub] Missing Voxel modules or BotRigs; hooks skipped.")
-    end
-else
-    warn("[GoldHub] " .. identifyexecutor .. " missing hookfunction or require.")
-end
-
--- 6. FOV Circle Setup (Throttled / Low-overhead)
+-- 5. FOV Circle Setup
 local aimbotFOV = Instance.new("ScreenGui")
 aimbotFOV.Name = "AimbotFOV"
 aimbotFOV.ResetOnSpawn = false
@@ -120,176 +83,7 @@ RunService.RenderStepped:Connect(function()
     end
 end)
 
--- 7. Ballistics & Target Helpers
-local raycastParams = RaycastParams.new()
-raycastParams.IgnoreWater = true
-
-local function calculateDrop(travelTime, speed)
-    local drag = (rawget(ballistics, "DRAG") or 0) * speed
-    local gravity = rawget(ballistics, "GRAVITY") or 0
-    if drag == 0 or travelTime <= 0 then
-        return gravity * (travelTime * travelTime * 0.5)
-    end
-    local k = drag * travelTime
-    return gravity * (travelTime * travelTime / 4 + (k - math.log(1 + k)) / (2 * drag * drag))
-end
-
-local function getAimPart(object)
-    if not object then return nil end
-    if State.AimPart == "Head" then
-        return object:FindFirstChild("Head") or object.PrimaryPart or object:FindFirstChild("HumanoidRootPart")
-    end
-    return object:FindFirstChild("UpperTorso")
-        or object:FindFirstChild("Torso")
-        or object.PrimaryPart
-        or object:FindFirstChild("HumanoidRootPart")
-end
-
-local function isVisible(part, origin)
-    if not State.WallCheck then return true end
-    local character = localPlayer.Character
-    if not (character and part) then return false end
-
-    raycastParams.FilterType = Enum.RaycastFilterType.Exclude
-    local filter = { character }
-    for i = 1, #excludeFilter do
-        filter[#filter + 1] = excludeFilter[i]
-    end
-    raycastParams.FilterDescendantsInstances = filter
-
-    local delta = part.Position - origin
-    local result = workspace:Raycast(origin, delta, raycastParams)
-    if not result then return true end
-    return result.Instance:IsDescendantOf(part.Parent)
-end
-
-local function getBestTarget(origin)
-    if not State.SilentAim or not currentCamera then return nil, nil end
-
-    local fovSq = (tonumber(State.FOVRadius) or 150) ^ 2
-    local mouseLoc = touchEnabled and (currentCamera.ViewportSize * 0.5) or UserInputService:GetMouseLocation()
-    local myTeam = localPlayer.Team and localPlayer.Team.Name
-
-    local bestPart, bestPos
-    local bestDistSq = fovSq
-
-    local function evaluate(object, teamName)
-        if not object or object == localPlayer.Character then return end
-        if object:GetAttribute("Protected") or object:GetAttribute("Alive") == false then return end
-
-        local humanoid = object:FindFirstChildOfClass("Humanoid")
-        if humanoid and humanoid.Health <= 0 then return end
-        if State.TeamCheck and myTeam and teamName == myTeam then return end
-
-        local aimPart = getAimPart(object)
-        if not aimPart then return end
-
-        local screenPoint, onScreen = currentCamera:WorldToViewportPoint(aimPart.Position)
-        if not onScreen then return end
-
-        local dx = screenPoint.X - mouseLoc.X
-        local dy = screenPoint.Y - mouseLoc.Y
-        local distSq = dx * dx + dy * dy
-        if distSq >= bestDistSq then return end
-
-        if not isVisible(aimPart, origin) then return end
-
-        bestDistSq = distSq
-        bestPart = aimPart
-        bestPos = aimPart.Position
-    end
-
-    for _, player in ipairs(Players:GetPlayers()) do
-        if player ~= localPlayer and not player.Neutral then
-            evaluate(player.Character, player.Team and player.Team.Name)
-        end
-    end
-
-    if botRigs then
-        for _, bot in ipairs(botRigs:GetChildren()) do
-            local team = bot:GetAttribute("Team")
-            if team == "Blues" or team == "Reds" then
-                evaluate(bot, team)
-            end
-        end
-    end
-
-    return bestPart, bestPos
-end
-
-local function predictTargetPos(part, pos, travelTime)
-    local speed = rawget(ballistics, "SPEED") or 1000
-    local tool = localPlayer.Character and localPlayer.Character:FindFirstChildOfClass("Tool")
-    if tool then
-        local scriptObj = tool:FindFirstChildOfClass("LocalScript")
-        if scriptObj then
-            local name = scriptObj.Name:lower()
-            if name:find("dmr", 1, true) then
-                speed = rawget(ballistics, "DMR_SPEED") or speed
-            elseif name:find("rifle", 1, true) then
-                speed = rawget(ballistics, "RIFLE_SPEED") or speed
-            end
-        end
-    end
-    local drop = calculateDrop(travelTime, speed)
-    return pos + part.AssemblyLinearVelocity * travelTime + Vector3.new(0, 0.5 * drop * travelTime * travelTime, 0)
-end
-
--- 8. Safe Return-Only Hook (Fixes 'rad' Vector3 crash in ARClient)
-local function hookSpreadDirSafe(moduleTable)
-    if not moduleTable or not hookfunction then return end
-    local original = rawget(moduleTable, "spreadDir")
-    if type(original) ~= "function" then return end
-
-    local origRef
-    local ok, hooked = pcall(hookfunction, original, newcclosure(function(self, direction, arg3, arg4, arg5)
-        local fallback = origRef or original
-        local ret
-        if arg5 ~= nil then
-            ret = fallback(self, direction, arg3, arg4, arg5)
-        elseif arg4 ~= nil then
-            ret = fallback(self, direction, arg3, arg4)
-        elseif arg3 ~= nil then
-            ret = fallback(self, direction, arg3)
-        else
-            ret = fallback(self, direction)
-        end
-
-        if not State.SilentAim or typeof(ret) ~= "Vector3" then
-            return ret
-        end
-
-        local okAim, aimDir = pcall(function()
-            local cam = workspace.CurrentCamera
-            if not cam then return nil end
-            local origin = cam.CFrame.Position
-            local targetPart, targetPos = getBestTarget(origin)
-            if not (targetPart and targetPos) then return nil end
-
-            local travelFn = tracers and rawget(tracers, "travelTime")
-            local travelTime = type(travelFn) == "function" and travelFn(origin, targetPos) or 0
-            local predicted = predictTargetPos(targetPart, targetPos, travelTime)
-            local dir = predicted - origin
-            if dir.Magnitude < 1e-4 then return nil end
-            return dir.Unit
-        end)
-
-        if okAim and typeof(aimDir) == "Vector3" then
-            return aimDir
-        end
-        return ret
-    end))
-
-    if ok and type(hooked) == "function" then
-        origRef = hooked
-    end
-end
-
-if gunRecoil and ballistics and tracers then
-    hookSpreadDirSafe(gunRecoil)
-end
-
--- 9. ESP Cleanup & Helpers
+-- 6. ESP Cleanup & Helpers
 local TEAM_COLORS = {
     Blues = Color3.fromRGB(0, 120, 255),
     Reds = Color3.fromRGB(255, 60, 60),
@@ -374,7 +168,7 @@ local function setESPEnabled(enabled)
     end
 end
 
--- 10. Aurora UI
+-- 7. Aurora UI
 local Window = Aurora:CreateWindow({
     Name = "GoldHub",
     Subtitle = "Voxel Wars",
@@ -384,7 +178,7 @@ local Window = Aurora:CreateWindow({
 })
 
 local Tab = Window:CreateTab("Main", "crosshair", "Voxel Wars Features")
-local Section = Tab:CreateSection("Combat", "ESP and Aimbot settings")
+local Section = Tab:CreateSection("Visuals", "ESP and FOV settings")
 
 Section:CreateToggle({
     Name = "Player ESP",
@@ -392,39 +186,6 @@ Section:CreateToggle({
     Flag = "PlayerESP",
     Default = false,
     Callback = setESPEnabled,
-})
-
-Section:CreateToggle({
-    Name = "Silent Aim",
-    Description = "Redirect shots toward FOV targets",
-    Flag = "SilentAim",
-    Default = false,
-    Callback = function(v) State.SilentAim = v end,
-})
-
-Section:CreateDropdown({
-    Name = "Aim Part",
-    Description = "Body part to prioritize",
-    Options = { "Head", "Torso" },
-    Default = "Head",
-    Flag = "AimPart",
-    Callback = function(v) State.AimPart = v end,
-})
-
-Section:CreateToggle({
-    Name = "Team Check",
-    Description = "Ignore teammates",
-    Flag = "TeamCheck",
-    Default = true,
-    Callback = function(v) State.TeamCheck = v end,
-})
-
-Section:CreateToggle({
-    Name = "Wall Check",
-    Description = "Skip targets behind solid walls",
-    Flag = "WallCheck",
-    Default = false,
-    Callback = function(v) State.WallCheck = v end,
 })
 
 Section:CreateToggle({
@@ -446,5 +207,5 @@ Section:CreateSlider({
     Callback = function(v) State.FOVRadius = v end,
 })
 
-Section:CreateLabel("Credits: GoldHub")
+Section:CreateLabel("Credits: GoldHub (Hookless Safe Build)")
 Window:CreateSettingsTab("Settings", "settings")
