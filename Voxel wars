@@ -1,0 +1,416 @@
+--[[
+    GoldHub - Voxel Wars
+    Deobfuscated & Rewritten to use Aurora UI Library
+    FIXED: Fail-safe hooks for Mobile/PC executors to prevent gun breaking
+]]
+
+-- 1. Cleanup old UI instances
+local coreGui = game:GetService("CoreGui")
+if coreGui:FindFirstChild("ToraScript") then coreGui.ToraScript:Destroy() end
+if coreGui:FindFirstChild("AimbotFOV") then coreGui.AimbotFOV:Destroy() end
+if coreGui:FindFirstChild("GoldHub") then coreGui.GoldHub:Destroy() end
+
+-- 2. Load Aurora UI Library
+local Aurora = loadstring(game:HttpGet("https://raw.githubusercontent.com/jewsmpnigeria-cmyk/Aurora-/refs/heads/main/Aurora"))()
+
+-- 3. Executor Compatibility Fallbacks
+local cloneref = cloneref or function(p) return p end
+local clonefunction = clonefunction or function(p) return p end
+local newcclosure = newcclosure or clonefunction
+local identifyexecutor = identifyexecutor and identifyexecutor() or "Unknown Executor"
+
+-- 4. Service References
+local Players = cloneref(game:GetService("Players"))
+local UserInputService = cloneref(game:GetService("UserInputService"))
+local RunService = cloneref(game:GetService("RunService"))
+local ReplicatedStorage = cloneref(game:GetService("ReplicatedStorage"))
+
+local localPlayer = Players.LocalPlayer
+local currentCamera = workspace.CurrentCamera
+local botRigs = workspace:WaitForChild("BotRigs")
+
+-- Detect mobile environment for proper mouse/camera handling
+local touchEnabled = UserInputService.TouchEnabled and not UserInputService.KeyboardEnabled and not UserInputService.MouseEnabled
+
+-- Global State
+_G.ESP = false
+_G.ESPObjects = {}
+_G.SilentAim = false
+_G.AimPart = "Head"
+_G.TeamCheck = true
+_G.WallCheck = false
+_G.ShowFOV = false
+_G.FOVRadius = 150
+
+-- 5. Voxel Modules & Workspace References
+local voxelLoose = workspace:FindFirstChild("VoxelLoose")
+local voxelFireFX = workspace:FindFirstChild("VoxelFireFX")
+local voxelChips = workspace:FindFirstChild("VoxelChips")
+local vehicleHulls = workspace:FindFirstChild("VehicleHulls")
+local helicopters = workspace:FindFirstChild("Helicopters")
+
+local recoilCore, gunRecoil, ballistics, tracers
+if hookfunction and require then
+    local ok1, gr = pcall(require, ReplicatedStorage.Voxel.GunRecoil)
+    local ok2, rc = pcall(require, ReplicatedStorage.Voxel.RecoilCore)
+    local ok3, ba = pcall(require, ReplicatedStorage.Voxel.Ballistics)
+    local ok4, tr = pcall(require, ReplicatedStorage.Voxel.Tracers)
+    
+    if ok1 and ok2 and ok3 and ok4 and voxelLoose and voxelFireFX and voxelChips and vehicleHulls and helicopters and botRigs then
+        gunRecoil = gr
+        recoilCore = rc
+        ballistics = ba
+        tracers = tr
+    else
+        warn("[GoldHub] Missing Voxel modules or workspace folders; hook skipped.")
+    end
+else
+    warn("[GoldHub] " .. identifyexecutor .. " missing hookfunction or require.")
+end
+
+-- 6. FOV Circle Setup (Mobile Optimized)
+local aimbotFOV = Instance.new("ScreenGui")
+aimbotFOV.Name = "AimbotFOV"
+aimbotFOV.ResetOnSpawn = false
+aimbotFOV.IgnoreGuiInset = true
+aimbotFOV.DisplayOrder = 999
+aimbotFOV.Parent = coreGui
+
+local circle = Instance.new("Frame")
+circle.Name = "Circle"
+circle.AnchorPoint = Vector2.new(0.5, 0.5)
+circle.BackgroundTransparency = 1
+circle.Size = UDim2.fromOffset(_G.FOVRadius * 2, _G.FOVRadius * 2)
+circle.Parent = aimbotFOV
+
+local uiCorner = Instance.new("UICorner")
+uiCorner.CornerRadius = UDim.new(1, 0)
+uiCorner.Parent = circle
+
+local uiStroke = Instance.new("UIStroke")
+uiStroke.Thickness = 1.5
+uiStroke.Color = Color3.fromRGB(255, 215, 0) -- Gold color for GoldHub
+uiStroke.Transparency = 0.2
+uiStroke.Parent = circle
+
+RunService.RenderStepped:Connect(function()
+    currentCamera = workspace.CurrentCamera
+    -- Mobile fix: Use center of screen instead of GetMouseLocation which can bug on touch
+    local mouseLoc = touchEnabled and currentCamera.ViewportSize / 2 or UserInputService:GetMouseLocation()
+    circle.Position = UDim2.fromOffset(mouseLoc.X, mouseLoc.Y)
+    circle.Size = UDim2.fromOffset(_G.FOVRadius * 2, _G.FOVRadius * 2)
+    circle.Visible = _G.ShowFOV
+end)
+
+-- 7. Core Logic Functions
+local raycastParams = RaycastParams.new()
+raycastParams.FilterType = Enum.RaycastFilterType.Exclude
+raycastParams.IgnoreWater = true
+
+local function calculateDrop(time, speed)
+    local drag = rawget(ballistics, "DRAG") * speed
+    return rawget(ballistics, "GRAVITY") * (time * time / 4 + (drag * time - math.log(1 + drag * time)) / (2 * drag * drag))
+end
+
+local function getAimPart(object)
+    if not object then return nil end
+    if _G.AimPart == "Head" then
+        local head = object:FindFirstChild("Head")
+        return head or object.PrimaryPart or object:FindFirstChild("HumanoidRootPart")
+    end
+    local upperTorso = object:FindFirstChild("UpperTorso")
+    if not upperTorso then
+        local torso = object:FindFirstChild("Torso")
+        return torso or object.PrimaryPart or object:FindFirstChild("HumanoidRootPart")
+    end
+    return upperTorso
+end
+
+local function checkWall(instance, pos)
+    local character = localPlayer.Character
+    if not (character and instance) then return false, nil, nil end
+    
+    if _G.WallCheck then
+        raycastParams.FilterType = Enum.RaycastFilterType.Exclude
+        raycastParams.FilterDescendantsInstances = { character, voxelFireFX, voxelLoose, voxelChips, vehicleHulls, helicopters }
+    else
+        raycastParams.FilterType = Enum.RaycastFilterType.Include
+        raycastParams.FilterDescendantsInstances = { instance }
+    end
+    
+    local raycast = workspace:Raycast(pos, instance.Position - pos, raycastParams)
+    if not raycast then return true, nil, nil end
+    if raycast.Instance:IsDescendantOf(instance.Parent) then
+        return true, raycast.Instance, raycast.Position
+    end
+    return false, raycast.Instance, raycast.Position
+end
+
+local function getBestTarget(position)
+    if not _G.SilentAim then return nil, nil end
+    
+    local fov = tonumber(_G.FOVRadius) or 150
+    local bestPart, bestPos
+    local minMag = fov
+    local mouseLoc = touchEnabled and currentCamera.ViewportSize / 2 or UserInputService:GetMouseLocation()
+    
+    local function evaluate(object, teamName)
+        if not object then return end
+        if object:GetAttribute("Protected") or object:GetAttribute("Alive") == false then return end
+        
+        local humanoid = object:FindFirstChildOfClass("Humanoid")
+        if humanoid and humanoid.Health <= 0 then return end
+        
+        if _G.TeamCheck and localPlayer.Team and teamName == localPlayer.Team.Name then return end
+        
+        local aimPart = getAimPart(object)
+        if not aimPart then return end
+        
+        local screenPoint, onScreen = currentCamera:WorldToViewportPoint(aimPart.Position)
+        if not onScreen then return end
+        
+        local visible, hitInst, hitPos = checkWall(aimPart, position)
+        if not visible then
+            local hrp = object.PrimaryPart or object:FindFirstChild("HumanoidRootPart")
+            if not hrp then return end
+            visible, hitInst, hitPos = checkWall(hrp, position)
+            if not visible then return end
+        end
+        
+        local targetPart = hitInst or aimPart
+        local targetPos = hitPos or targetPart.Position
+        local mag = (Vector2.new(screenPoint.X, screenPoint.Y) - mouseLoc).Magnitude
+        
+        if mag < minMag then
+            bestPart = targetPart
+            bestPos = targetPos
+            minMag = mag
+        end
+    end
+    
+    for _, player in ipairs(Players:GetPlayers()) do
+        if player ~= localPlayer and not player.Neutral then
+            evaluate(player.Character, player.Team and player.Team.Name)
+        end
+    end
+    
+    for _, bot in ipairs(botRigs:GetChildren()) do
+        local team = bot:GetAttribute("Team")
+        if team == "Blues" or team == "Reds" then
+            evaluate(bot, team)
+        end
+    end
+    
+    return bestPart, bestPos
+end
+
+local function calculateBulletDropVelocity(part, pos, time)
+    local speed = rawget(ballistics, "SPEED")
+    local tool = localPlayer.Character and localPlayer.Character:FindFirstChildOfClass("Tool")
+    if tool then
+        local script = tool:FindFirstChildOfClass("LocalScript")
+        if script then
+            local name = script.Name:lower()
+            local dmrSpeed = name:match("dmr", 1) and rawget(ballistics, "DMR_SPEED")
+            local rifleSpeed = name:match("rifle", 1) and rawget(ballistics, "RIFLE_SPEED")
+            speed = dmrSpeed or rifleSpeed or speed
+        end
+    end
+    return pos + part.AssemblyLinearVelocity * time + 0.5 * Vector3.new(0, calculateDrop(time, speed), 0) * time ^ 2
+end
+
+-- 8. FAIL-SAFE Hooking Logic (Fixes Mobile Gun Crashing)
+local function safeHook(targetFunc, hookFunc)
+    if not hookfunction then return targetFunc, false end
+    local success, original = pcall(hookfunction, targetFunc, hookFunc)
+    if not success or not original then
+        warn("[GoldHub] hookfunction failed/unsupported. Silent Aim disabled to prevent gun crash.")
+        return targetFunc, false
+    end
+    return original, true
+end
+
+if gunRecoil and ballistics and tracers then
+    local originalSpread = rawget(gunRecoil, "spreadDir")
+    local hookedSpread, hookSuccess = safeHook(originalSpread, newcclosure(function(p14, p15, ...)
+        if _G.SilentAim and hookSuccess then
+            local success, result = pcall(function()
+                local position = currentCamera.CFrame.Position
+                local targetPart, targetPos = getBestTarget(position)
+                if targetPart and targetPos then
+                    local travelTime = rawget(tracers, "travelTime")(position, targetPos)
+                    local newDir = calculateBulletDropVelocity(targetPart, targetPos, travelTime)
+                    return hookedSpread(p14, newDir, ...)
+                end
+            end)
+            if success and result ~= nil then return result end
+        end
+        -- Fallback: If hook failed or silent aim errored, call original to ensure gun still shoots
+        local funcToCall = hookedSpread or originalSpread
+        return funcToCall(p14, p15, ...)
+    end))
+
+    local originalRecoil = rawget(recoilCore, "spreadDir")
+    local hookedRecoil, hookSuccess2 = safeHook(originalRecoil, newcclosure(function(...)
+        if _G.SilentAim and hookSuccess2 then
+            local success, result = pcall(function()
+                local position = currentCamera.CFrame.Position
+                local targetPart, targetPos = getBestTarget(position)
+                if targetPart and targetPos then
+                    local travelTime = rawget(tracers, "travelTime")(position, targetPos)
+                    local newDir = calculateBulletDropVelocity(targetPart, targetPos, travelTime)
+                    return (newDir - position).Unit
+                end
+            end)
+            if success and result ~= nil then return result end
+        end
+        local funcToCall = hookedRecoil or originalRecoil
+        return funcToCall(...)
+    end))
+end
+
+-- 9. Aurora UI Construction
+local Window = Aurora:CreateWindow({
+    Name = "GoldHub",
+    Subtitle = "Voxel Wars",
+    Theme = "Gold",
+    ToggleKey = Enum.KeyCode.RightShift,
+    Size = Vector2.new(720, 480)
+})
+
+local Tab = Window:CreateTab("Main", "crosshair", "Voxel Wars Features")
+local Section = Tab:CreateSection("Combat", "ESP and Aimbot settings")
+
+Section:CreateToggle({
+    Name = "Player ESP",
+    Description = "Highlight players and bots with team colors",
+    Flag = "PlayerESP",
+    Default = false,
+    Callback = function(esp)
+        _G.ESP = esp
+        local colors = { Blues = Color3.fromRGB(0, 120, 255), Reds = Color3.fromRGB(255, 60, 60) }
+        
+        local function destroyObj(key)
+            if _G.ESPObjects[key] then
+                _G.ESPObjects[key]:Destroy()
+                _G.ESPObjects[key] = nil
+            end
+        end
+        
+        local function makeHighlight(child, isBot)
+            if not _G.ESP or not child:IsA("Model") then return end
+            if child == localPlayer.Character then return end
+            destroyObj(child)
+            
+            local playerESP = Instance.new("Highlight")
+            playerESP.Name = "PlayerESP"
+            playerESP.Adornee = child
+            playerESP.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+            playerESP.FillTransparency = 0.5
+            playerESP.OutlineTransparency = 0
+            
+            local function updateColor()
+                if not _G.ESP then return end
+                local team = isBot and child:GetAttribute("Team") or (Players:GetPlayerFromCharacter(child) and Players:GetPlayerFromCharacter(child).Team and Players:GetPlayerFromCharacter(child).Team.Name)
+                local color = colors[team]
+                playerESP.Enabled = color ~= nil
+                if color then
+                    playerESP.FillColor = color
+                    playerESP.OutlineColor = color
+                end
+            end
+            
+            playerESP.Parent = child
+            _G.ESPObjects[child] = playerESP
+            updateColor()
+            if isBot then child:GetAttributeChangedSignal("Team"):Connect(updateColor) end
+        end
+        
+        if esp then
+            local function connect(p)
+                if p == localPlayer then return end
+                local function onChar(char) makeHighlight(char, false) end
+                if p.Character then onChar(p.Character) end
+                p.CharacterAdded:Connect(onChar)
+            end
+            for _, v in ipairs(Players:GetPlayers()) do connect(v) end
+            for _, v in ipairs(botRigs:GetChildren()) do makeHighlight(v, true) end
+            Players.PlayerAdded:Connect(function(p) if _G.ESP then connect(p) end end)
+            botRigs.ChildAdded:Connect(function(c) if _G.ESP then makeHighlight(c, true) end end)
+        else
+            for k, v in pairs(_G.ESPObjects) do
+                v:Destroy()
+                _G.ESPObjects[k] = nil
+            end
+        end
+    end
+})
+
+Section:CreateToggle({
+    Name = "Silent Aim",
+    Description = "Automatically lock onto enemies (Fail-safe enabled)",
+    Flag = "SilentAim",
+    Default = false,
+    Callback = function(silentAim)
+        _G.SilentAim = silentAim
+    end
+})
+
+Section:CreateDropdown({
+    Name = "Aim Part",
+    Description = "Body part to prioritize",
+    Options = { "Head", "Torso" },
+    Default = "Head",
+    Flag = "AimPart",
+    Callback = function(aimPart)
+        _G.AimPart = aimPart
+    end
+})
+
+Section:CreateToggle({
+    Name = "Team Check",
+    Description = "Ignore players on your own team",
+    Flag = "TeamCheck",
+    Default = true,
+    Callback = function(teamCheck)
+        _G.TeamCheck = teamCheck
+    end
+})
+
+Section:CreateToggle({
+    Name = "Wall Check",
+    Description = "Allow shooting through walls",
+    Flag = "WallCheck",
+    Default = false,
+    Callback = function(wallCheck)
+        _G.WallCheck = wallCheck
+    end
+})
+
+Section:CreateToggle({
+    Name = "Show FOV",
+    Description = "Display the FOV circle on screen",
+    Flag = "ShowFOV",
+    Default = false,
+    Callback = function(showFOV)
+        _G.ShowFOV = showFOV
+    end
+})
+
+Section:CreateSlider({
+    Name = "FOV Radius",
+    Description = "Adjust the size of the FOV circle",
+    Min = 50,
+    Max = 500,
+    Default = 150,
+    Increment = 1,
+    Flag = "FOVRadius",
+    Callback = function(fovRadius)
+        _G.FOVRadius = fovRadius
+    end
+})
+
+Section:CreateLabel("Credits: GoldHub")
+
+-- Native Aurora Settings Tab
+Window:CreateSettingsTab("Settings", "settings")
