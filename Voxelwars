@@ -1,5 +1,9 @@
 --[[
-    GoldHub - Voxel Wars (Optimized + Shooting Fix)
+    GoldHub - Voxel Wars (Full Fixed + Optimized Build)
+    Fixes:
+      - Return-only spreadDir hook to avoid 'rad' Vector3 crash in ARClient
+      - Removed varargs from the previous hook design for mobile executor safety
+      - Throttled FOV updates, cached raycast exclusions, and leak-free ESP cleanup
 ]]
 
 -- 1. Cleanup old UI instances
@@ -231,17 +235,28 @@ local function predictTargetPos(part, pos, travelTime)
     return pos + part.AssemblyLinearVelocity * travelTime + Vector3.new(0, 0.5 * drop * travelTime * travelTime, 0)
 end
 
--- 8. Safe Single-Point Hook (Preserves Gun Firing)
-local function hookSpreadDir(moduleTable, returnDirectionVector)
-    if not moduleTable then return end
+-- 8. Safe Return-Only Hook (Fixes 'rad' Vector3 crash in ARClient)
+local function hookSpreadDirSafe(moduleTable)
+    if not moduleTable or not hookfunction then return end
     local original = rawget(moduleTable, "spreadDir")
     if type(original) ~= "function" then return end
 
     local origRef
-    local ok, hooked = pcall(hookfunction, original, newcclosure(function(self, direction)
+    local ok, hooked = pcall(hookfunction, original, newcclosure(function(self, direction, arg3, arg4, arg5)
         local fallback = origRef or original
-        if not State.SilentAim then
-            return fallback(self, direction)
+        local ret
+        if arg5 ~= nil then
+            ret = fallback(self, direction, arg3, arg4, arg5)
+        elseif arg4 ~= nil then
+            ret = fallback(self, direction, arg3, arg4)
+        elseif arg3 ~= nil then
+            ret = fallback(self, direction, arg3)
+        else
+            ret = fallback(self, direction)
+        end
+
+        if not State.SilentAim or typeof(ret) ~= "Vector3" then
+            return ret
         end
 
         local okAim, aimDir = pcall(function()
@@ -256,13 +271,13 @@ local function hookSpreadDir(moduleTable, returnDirectionVector)
             local predicted = predictTargetPos(targetPart, targetPos, travelTime)
             local dir = predicted - origin
             if dir.Magnitude < 1e-4 then return nil end
-            return returnDirectionVector and dir.Unit or dir
+            return dir.Unit
         end)
 
         if okAim and typeof(aimDir) == "Vector3" then
-            return fallback(self, aimDir)
+            return aimDir
         end
-        return fallback(self, direction)
+        return ret
     end))
 
     if ok and type(hooked) == "function" then
@@ -270,9 +285,8 @@ local function hookSpreadDir(moduleTable, returnDirectionVector)
     end
 end
 
-if gunRecoil and recoilCore and ballistics and tracers then
-    hookSpreadDir(gunRecoil, false)
-    hookSpreadDir(recoilCore, true)
+if gunRecoil and ballistics and tracers then
+    hookSpreadDirSafe(gunRecoil)
 end
 
 -- 9. ESP Cleanup & Helpers
