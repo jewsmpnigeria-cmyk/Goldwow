@@ -1,3 +1,10 @@
+--[[
+    GoldHub - Voxel Wars
+    Deobfuscated & Rewritten to use Aurora UI Library
+    FIXED: No varargs (...) used - fully mobile executor compatible
+]]
+
+-- 1. Cleanup old UI instances
 local coreGui = game:GetService("CoreGui")
 if coreGui:FindFirstChild("ToraScript") then coreGui.ToraScript:Destroy() end
 if coreGui:FindFirstChild("AimbotFOV") then coreGui.AimbotFOV:Destroy() end
@@ -22,7 +29,7 @@ local localPlayer = Players.LocalPlayer
 local currentCamera = workspace.CurrentCamera
 local botRigs = workspace:WaitForChild("BotRigs")
 
--- Detect mobile environment for proper mouse/camera handling
+-- Detect mobile environment
 local touchEnabled = UserInputService.TouchEnabled and not UserInputService.KeyboardEnabled and not UserInputService.MouseEnabled
 
 -- Global State
@@ -82,13 +89,12 @@ uiCorner.Parent = circle
 
 local uiStroke = Instance.new("UIStroke")
 uiStroke.Thickness = 1.5
-uiStroke.Color = Color3.fromRGB(255, 215, 0) -- Gold color for GoldHub
+uiStroke.Color = Color3.fromRGB(255, 215, 0)
 uiStroke.Transparency = 0.2
 uiStroke.Parent = circle
 
 RunService.RenderStepped:Connect(function()
     currentCamera = workspace.CurrentCamera
-    -- Mobile fix: Use center of screen instead of GetMouseLocation which can bug on touch
     local mouseLoc = touchEnabled and currentCamera.ViewportSize / 2 or UserInputService:GetMouseLocation()
     circle.Position = UDim2.fromOffset(mouseLoc.X, mouseLoc.Y)
     circle.Size = UDim2.fromOffset(_G.FOVRadius * 2, _G.FOVRadius * 2)
@@ -212,7 +218,7 @@ local function calculateBulletDropVelocity(part, pos, time)
     return pos + part.AssemblyLinearVelocity * time + 0.5 * Vector3.new(0, calculateDrop(time, speed), 0) * time ^ 2
 end
 
--- 8. FAIL-SAFE Hooking Logic (Fixes Mobile Gun Crashing)
+-- 8. FAIL-SAFE Hooking Logic (NO VARARGS - Mobile Compatible)
 local function safeHook(targetFunc, hookFunc)
     if not hookfunction then return targetFunc, false end
     local success, original = pcall(hookfunction, targetFunc, hookFunc)
@@ -224,8 +230,9 @@ local function safeHook(targetFunc, hookFunc)
 end
 
 if gunRecoil and ballistics and tracers then
+    -- Hook 1: GunRecoil.spreadDir (explicit args, no varargs)
     local originalSpread = rawget(gunRecoil, "spreadDir")
-    local hookedSpread, hookSuccess = safeHook(originalSpread, newcclosure(function(p14, p15, ...)
+    local hookedSpread, hookSuccess = safeHook(originalSpread, newcclosure(function(self, direction)
         if _G.SilentAim and hookSuccess then
             local success, result = pcall(function()
                 local position = currentCamera.CFrame.Position
@@ -233,18 +240,19 @@ if gunRecoil and ballistics and tracers then
                 if targetPart and targetPos then
                     local travelTime = rawget(tracers, "travelTime")(position, targetPos)
                     local newDir = calculateBulletDropVelocity(targetPart, targetPos, travelTime)
-                    return hookedSpread(p14, newDir, ...)
+                    return hookedSpread(self, newDir)
                 end
             end)
             if success and result ~= nil then return result end
         end
-        -- Fallback: If hook failed or silent aim errored, call original to ensure gun still shoots
+        -- Fallback: call original to ensure gun still shoots
         local funcToCall = hookedSpread or originalSpread
-        return funcToCall(p14, p15, ...)
+        return funcToCall(self, direction)
     end))
 
+    -- Hook 2: RecoilCore.spreadDir (explicit args, no varargs)
     local originalRecoil = rawget(recoilCore, "spreadDir")
-    local hookedRecoil, hookSuccess2 = safeHook(originalRecoil, newcclosure(function(...)
+    local hookedRecoil, hookSuccess2 = safeHook(originalRecoil, newcclosure(function(self, direction)
         if _G.SilentAim and hookSuccess2 then
             local success, result = pcall(function()
                 local position = currentCamera.CFrame.Position
@@ -258,7 +266,7 @@ if gunRecoil and ballistics and tracers then
             if success and result ~= nil then return result end
         end
         local funcToCall = hookedRecoil or originalRecoil
-        return funcToCall(...)
+        return funcToCall(self, direction)
     end))
 end
 
@@ -405,5 +413,4 @@ Section:CreateSlider({
 
 Section:CreateLabel("Credits: GoldHub")
 
--- Native Aurora Settings Tab
 Window:CreateSettingsTab("Settings", "settings")
